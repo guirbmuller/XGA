@@ -1,0 +1,81 @@
+name: Check XGA SNR rankings with XMM and eRASS observations
+on:
+  push:
+    branches: ['checks/xga-snr-ranking']
+permissions:
+  contents: read
+  packages: read
+jobs:
+  observations:
+    runs-on: ubuntu-latest
+    timeout-minutes: 28
+    env:
+      FORNAX_IMAGE: ghcr.io/nasa-fornax/fornax-images/fornax-hea:dev-addeROSITAeSASSBuildScript
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Prepare the runner and fetch the official test archives
+        run: |
+          mkdir -p /tmp/xga-release-assets
+          git show db6f7b9028f5661d99d549e5712a372e691f0302:xga/sources/base.py > /tmp/xga-release-assets/before.py
+          cd /tmp/xga-release-assets
+          for archive in xga-test-daxa-output.tar.gz xga-test-xga-output.tar.gz xga-test-xspec-apec-3.1.3.tar.gz; do
+            curl -fsSL --retry 3 "https://github.com/DavidT3/XGA/releases/download/test-data-v1/$archive" -o "$archive" &
+          done
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          wait
+          sha256sum --check <<'DIGESTS'
+          f97a8c797fa1cade55ddd21dbf80db97fd9eb3a37de7f474455997121ce6c67f  xga-test-daxa-output.tar.gz
+          b947acde8c12c8491a0bafbea874a095693d6ced805f417904b95e6af85a9d38  xga-test-xga-output.tar.gz
+          b6945eab3a96dc354c3916a183f05a2f24536e21dd74713e4541d9d32e694287  xga-test-xspec-apec-3.1.3.tar.gz
+          DIGESTS
+          df -h /
+      - name: Mount the public calibration data and pull NASA Fornax
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker pull "$FORNAX_IMAGE" &
+          pull_pid=$!
+          curl -fsSL --retry 3 https://s3.amazonaws.com/mountpoint-s3-release/latest/x86_64/mount-s3.deb -o /tmp/mount-s3.deb
+          sudo dpkg -i /tmp/mount-s3.deb || (sudo apt-get update && sudo apt-get install -y -f)
+          sudo sed -i 's/#user_allow_other/user_allow_other/' /etc/fuse.conf
+          mkdir -p /tmp/nasa-heasarc /tmp/s3-cache
+          mount-s3 --no-sign-request --read-only --allow-other --region us-east-1 --cache /tmp/s3-cache --metadata-ttl indefinite nasa-heasarc /tmp/nasa-heasarc
+          wait "$pull_pid"
+          docker logout ghcr.io
+      - name: Run the regression on the parent and all ranking tests on the patch
+        run: |
+          sudo chmod -R a+rwX "$GITHUB_WORKSPACE"
+          docker run --rm -i \
+            -v "$GITHUB_WORKSPACE:/workspace" \
+            -v "/tmp/xga-release-assets:/ci-assets:ro" \
+            -v "/tmp/nasa-heasarc/xmm/data/CCF:/opt/support-data/xmm_ccf:ro" \
+            -v "/tmp/nasa-heasarc/caldb/data/SRG/caldb4DR1:/opt/support-data/erosita_caldb4DR1:ro" \
+            -w /workspace "$FORNAX_IMAGE" bash -eo pipefail -s <<'CHECK'
+          git config --global --add safe.directory /workspace
+          micromamba create -y -n xga-test -c conda-forge python=3.12 pip fitsio pyabel
+          eval "$(micromamba shell hook --shell bash)"
+          micromamba activate xga-test
+          export SETUPTOOLS_SCM_PRETEND_VERSION_FOR_XGA=0.0.0
+          python -m pip install --quiet --no-cache-dir '.[wide_product_compatibility]'
+          python tests/ci/manage_test_assets.py extract --repo-root /workspace --assets-dir /ci-assets --test-group core-and-product-tests
+          source tests/ci/fornax_env_setup.sh
+          sed -i "s/^num_cores = .*/num_cores = $(nproc)/" tests/test_data/config/xga.cfg
+          export XGA_CONFIG_DIR=/workspace/tests/test_data/config/
+          export PYTHONDONTWRITEBYTECODE=1
+          python --version
+          cls=tests.test_sources.test_base.TestBaseSource
+          cp xga/sources/base.py /tmp/patched.py
+          cp /ci-assets/before.py xga/sources/base.py
+          if python -m unittest -v "$cls.test_snr_ranking_allow_negative" 2>&1 | tee /tmp/baseline.log; then
+            echo 'The regression was not reproduced'
+            exit 1
+          fi
+          cp /tmp/patched.py xga/sources/base.py
+          python -m unittest -v "$cls.test_obs_ids_assigned" "$cls.test_snr_ranking_allow_negative" "$cls.test_snr_ranking_stacked_instruments" "$cls.test_snr_ranking_order" tests.test_utils.test_utils.TestUtils.test_mission_xy_units
+          grep -E '^(FAIL|ERROR): test_snr_ranking_allow_negative' /tmp/baseline.log
+          git diff --exit-code -- xga/sources/base.py tests/test_sources/test_base.py
+          CHECK
